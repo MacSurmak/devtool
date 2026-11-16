@@ -34,10 +34,10 @@ from devtool_pkg.constants import (
 )
 from devtool_pkg.cross_check import (
     IGNORED_REPO_DIRS,
-    run_pyright_overlay,
-    validate_repo_cross_references,
+    run_fast_overlay_checks,
 )
 from devtool_pkg.errors import ConfigurationError, PatchRejectedError
+from devtool_pkg.ignore import load_dumpignore_rules
 from devtool_pkg.models import (
     CreateOp,
     DeleteOp,
@@ -62,8 +62,9 @@ from devtool_pkg.runner import (
 )
 from devtool_pkg.validator import (
     format_violation_report,
+    is_python_source,
     validate_commit_message,
-    validate_file_content,
+    validate_file_ast_invariants,
     validate_text_block_for_omissions,
 )
 
@@ -668,24 +669,41 @@ def _classify_single_violation(
 
 
 def _evaluate_staged_overlay(
-    ws_root: Path,
+    ws: WorkspacePaths,
     staged_files: dict[str, str],
     deleted_paths: set[str],
     block_line_ranges: dict[tuple[str, str], tuple[int, int]],
 ) -> tuple[list[RuleViolation], list[RuleViolation], dict[tuple[str, str], int]]:
-    """Run Ruff, AST invariants, cross-file contract checks, and Pyright overlay on staged state."""
+    """Run batch Ruff, Pyright, AST invariants, and cross-file contract checks on one overlay."""
     blocking: list[RuleViolation] = []
     warnings: list[RuleViolation] = []
     in_block_counts: dict[tuple[str, str], int] = {}
 
-    raw_violations: list[RuleViolation] = []
-    for rel_p, final_content in staged_files.items():
-        raw_violations.extend(validate_file_content(rel_p, final_content))
+    py_target_paths = sorted(
+        p for p, text in staged_files.items() if is_python_source(p, text)
+    )
+    ignore_rules = (
+        load_dumpignore_rules(ws.dumpignore_file)
+        if ws.dumpignore_file.exists()
+        else ()
+    )
 
-    py_staged = frozenset(p for p in staged_files if p.endswith(".py"))
-    if py_staged:
+    overlay_violations, cross_violations, syntax_errors = run_fast_overlay_checks(
+        root=ws.root,
+        staged_files=staged_files,
+        deleted_paths=deleted_paths,
+        target_paths=py_target_paths,
+        contents_by_path=staged_files,
+        contract_targets=frozenset(py_target_paths),
+        ignore_rules=ignore_rules,
+    )
+
+    raw_violations: list[RuleViolation] = list(overlay_violations)
+    for rel_p, final_content in staged_files.items():
         raw_violations.extend(
-            run_pyright_overlay(ws_root, staged_files, deleted_paths, py_staged)
+            validate_file_ast_invariants(
+                rel_p, final_content, rel_p in syntax_errors
+            )
         )
 
     for fv in raw_violations:
@@ -695,9 +713,7 @@ def _evaluate_staged_overlay(
         if warn is not None:
             warnings.append(warn)
 
-    blocking.extend(
-        validate_repo_cross_references(ws_root, staged_files, deleted_paths)
-    )
+    blocking.extend(cross_violations)
     return blocking, warnings, in_block_counts
 
 
@@ -856,7 +872,7 @@ def apply_patch(patch_path: str | None, force_push: bool) -> None:
     block_ranges = _compute_block_line_ranges(numbered_ops, staged_files)
 
     blocking_errs, legacy_warnings, in_block_counts = _evaluate_staged_overlay(
-        ws.root, staged_files, deleted_paths, block_ranges
+        ws, staged_files, deleted_paths, block_ranges
     )
     all_violations.extend(blocking_errs)
     final_statuses = _build_final_statuses(
@@ -901,24 +917,38 @@ def _collect_target_py_files(targets: list[str], root: Path) -> list[Path]:
 
 
 def validate_existing_files(targets: list[str]) -> None:
-    """Run Ruff, AST invariants, cross-file contract check, and Pyright on existing files."""
+    """Run batch Ruff, AST invariants, cross-file contract check, and Pyright on existing files."""
     ws = get_workspace_paths()
     files_to_check = _collect_target_py_files(targets, ws.root)
 
     checked_map: dict[str, str] = {}
-    all_violations: list[RuleViolation] = []
     for fp in files_to_check:
         rel_str = str(fp.relative_to(ws.root)).replace("\\", "/")
-        content = fp.read_text(encoding="utf-8", errors="replace")
-        checked_map[rel_str] = content
-        all_violations.extend(validate_file_content(rel_str, content))
+        checked_map[rel_str] = fp.read_text(encoding="utf-8", errors="replace")
 
-    all_violations.extend(
-        validate_repo_cross_references(ws.root, checked_map, set())
+    ignore_rules = (
+        load_dumpignore_rules(ws.dumpignore_file)
+        if ws.dumpignore_file.exists()
+        else ()
     )
-    all_violations.extend(
-        run_pyright_overlay(ws.root, {}, set(), frozenset(checked_map.keys()))
+    target_paths = sorted(checked_map.keys())
+    all_violations, cross_violations, syntax_errors = run_fast_overlay_checks(
+        root=ws.root,
+        staged_files={},
+        deleted_paths=set(),
+        target_paths=target_paths,
+        contents_by_path=checked_map,
+        contract_targets=frozenset(target_paths),
+        ignore_rules=ignore_rules,
     )
+    all_violations.extend(cross_violations)
+
+    for rel_str, content in checked_map.items():
+        all_violations.extend(
+            validate_file_ast_invariants(
+                rel_str, content, rel_str in syntax_errors
+            )
+        )
 
     if all_violations:
         report_text = format_violation_report(all_violations, [])

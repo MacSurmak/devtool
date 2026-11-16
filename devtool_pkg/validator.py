@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Final
+from typing import Final, TypedDict
 
 from devtool_pkg.constants import (
     HEAVY_SEP_WIDTH,
@@ -18,9 +18,6 @@ from devtool_pkg.constants import (
     RUFF_MAX_STATEMENTS,
     RUFF_SELECT_RULES,
     SUBPROCESS_TIMEOUT_SEC,
-)
-from devtool_pkg.cross_check import (
-    validate_repo_cross_references as validate_repo_cross_references,
 )
 from devtool_pkg.errors import ConfigurationError
 from devtool_pkg.models import OperationStatus, RuleViolation
@@ -71,11 +68,32 @@ SUBPROCESS_EXEC_ATTRS: Final[frozenset[str]] = frozenset(
 )
 
 
+class _RuffLocation(TypedDict):
+    row: int
+    column: int
+
+
+class _RuffDiag(TypedDict, total=False):
+    code: str | None
+    message: str
+    filename: str
+    location: _RuffLocation
+
+
 def _extract_line(lines: list[str], lineno: int) -> str:
     """Safely extract a 1-indexed source line for violation reporting."""
     if 1 <= lineno <= len(lines):
         return lines[lineno - 1].strip()
     return "<unknown line>"
+
+
+def is_python_source(rel_path: str, content: str) -> bool:
+    """Return True if the file path or shebang represents Python code."""
+    suffix = Path(rel_path).suffix.lower()
+    if suffix in (".py", ".pyi"):
+        return True
+    first_line = content.splitlines()[0].strip() if content.splitlines() else ""
+    return first_line.startswith("#!") and "python" in first_line
 
 
 def validate_commit_message(commit_msg: str) -> list[RuleViolation]:
@@ -144,52 +162,105 @@ def validate_text_block_for_omissions(
     return violations
 
 
-def _parse_ruff_diagnostics(
-    rel_path: str,
-    content: str,
+def parse_ruff_json_diagnostics(
     raw_json: str,
+    path_prefix: str,
+    contents_by_path: dict[str, str],
 ) -> list[RuleViolation]:
     """Convert Ruff JSON diagnostic records into RuleViolation instances."""
     try:
-        diagnostics: list[dict[str, str | int | dict[str, int]]] = json.loads(
-            raw_json
-        )
+        diagnostics: list[_RuffDiag] = json.loads(raw_json)
     except json.JSONDecodeError as exc:
         raise ConfigurationError(
-            f"Failed to parse Ruff JSON output for '{rel_path}': {exc.msg}"
+            f"Failed to parse Ruff JSON output: {exc.msg}"
         ) from exc
 
-    lines = content.splitlines()
+    lines_cache: dict[str, list[str]] = {}
     violations: list[RuleViolation] = []
     for item in diagnostics:
         raw_code = item["code"] if "code" in item else None
-        if raw_code is None or str(raw_code) in ("invalid-syntax", "E999", "SYNTAX"):
+        if raw_code is None or raw_code in ("invalid-syntax", "E999", "SYNTAX"):
             code_val = "SYNTAX"
         else:
-            code_val = str(raw_code)
-        msg_val = str(item["message"]) if "message" in item else "Linter violation"
-        lineno = 1
-        if "location" in item and isinstance(item["location"], dict):
-            loc_dict = item["location"]
-            if "row" in loc_dict and isinstance(loc_dict["row"], int):
-                lineno = loc_dict["row"]
+            code_val = raw_code
 
+        raw_file = item["filename"] if "filename" in item else ""
+        rel_p = (
+            raw_file[len(path_prefix) :]
+            if path_prefix and raw_file.startswith(path_prefix)
+            else raw_file
+        ).replace("\\", "/")
+
+        if rel_p not in lines_cache:
+            text = contents_by_path[rel_p] if rel_p in contents_by_path else ""
+            lines_cache[rel_p] = text.splitlines()
+
+        lineno = 1
+        if "location" in item:
+            lineno = item["location"]["row"]
+
+        msg_val = item["message"] if "message" in item else "Linter violation"
         violations.append(
             RuleViolation(
-                file_path=rel_path,
+                file_path=rel_p,
                 line_number=lineno,
                 rule_id=f"RUFF-{code_val}",
                 law_reference="Industrial Static Analysis (Ruff Engine)",
-                code_snippet=_extract_line(lines, lineno),
+                code_snippet=_extract_line(lines_cache[rel_p], lineno),
                 message=msg_val,
             )
         )
     return violations
 
 
-def _run_ruff_json_check(rel_path: str, content: str) -> list[RuleViolation]:
-    """Run isolated Ruff linter via stdin and convert JSON diagnostics into RuleViolations."""
-    env_copy: dict[str, str] = dict(os.environ)
+def run_ruff_batch(
+    cwd: Path,
+    rel_paths: list[str],
+    contents_by_path: dict[str, str],
+) -> list[RuleViolation]:
+    """Run one batch Ruff check across all target files in cwd."""
+    if not rel_paths:
+        return []
+    cmd = [
+        "ruff",
+        "check",
+        "--isolated",
+        "--output-format=json",
+        f"--select={RUFF_SELECT_RULES}",
+        "--config",
+        f"lint.mccabe.max-complexity={RUFF_MAX_COMPLEXITY}",
+        "--config",
+        f"lint.pylint.max-branches={RUFF_MAX_BRANCHES}",
+        "--config",
+        f"lint.pylint.max-statements={RUFF_MAX_STATEMENTS}",
+        *rel_paths,
+    ]
+    try:
+        completed = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=dict(os.environ),
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SEC,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise ConfigurationError(
+            "Required industrial linter 'ruff' is not installed. Install it via: pip install ruff"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ConfigurationError("Batch Ruff validation timed out.") from exc
+
+    raw_out = completed.stdout.strip()
+    if not raw_out or raw_out == "[]":
+        return []
+    prefix = str(cwd.resolve()) + "/"
+    return parse_ruff_json_diagnostics(raw_out, prefix, contents_by_path)
+
+
+def _run_ruff_stdin_single(rel_path: str, content: str) -> list[RuleViolation]:
+    """Run isolated Ruff linter via stdin for a single standalone file check."""
     cmd = [
         "ruff",
         "check",
@@ -210,7 +281,7 @@ def _run_ruff_json_check(rel_path: str, content: str) -> list[RuleViolation]:
         completed = subprocess.run(
             cmd,
             input=content,
-            env=env_copy,
+            env=dict(os.environ),
             capture_output=True,
             text=True,
             timeout=SUBPROCESS_TIMEOUT_SEC,
@@ -228,7 +299,7 @@ def _run_ruff_json_check(rel_path: str, content: str) -> list[RuleViolation]:
     raw_out = completed.stdout.strip()
     if not raw_out or raw_out == "[]":
         return []
-    return _parse_ruff_diagnostics(rel_path, content, raw_out)
+    return parse_ruff_json_diagnostics(raw_out, "", {rel_path: content})
 
 
 class _StrictArchitecturalASTInvariants(ast.NodeVisitor):
@@ -696,40 +767,35 @@ class _StrictArchitecturalASTInvariants(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def validate_file_content(rel_path: str, content: str) -> list[RuleViolation]:
-    """Run Ruff static analysis and strict AST architectural invariants on a file."""
+def validate_file_ast_invariants(
+    rel_path: str,
+    content: str,
+    has_syntax_err: bool,
+) -> list[RuleViolation]:
+    """Run text omission checks and in-process AST architectural invariants on one file."""
     violations: list[RuleViolation] = []
     violations.extend(validate_text_block_for_omissions(rel_path, "FILE", content))
 
-    suffix = Path(rel_path).suffix.lower()
-    first_line = content.splitlines()[0].strip() if content.splitlines() else ""
-    is_python = (
-        True
-        if suffix in (".py", ".pyi")
-        else (first_line.startswith("#!") and "python" in first_line)
-    )
-
-    if is_python:
-        ruff_violations = _run_ruff_json_check(rel_path, content)
-        violations.extend(ruff_violations)
-
-        has_syntax_err = any(v.rule_id == "RUFF-SYNTAX" for v in ruff_violations)
-        if not has_syntax_err:
-            compiled_code = compile(
-                content,
-                filename=rel_path,
-                mode="exec",
-                flags=ast.PyCF_ONLY_AST,
-            )
-            tree: ast.Module = compiled_code
-            ast_checker = _StrictArchitecturalASTInvariants(
-                file_path=rel_path,
-                source=content,
-            )
-            ast_checker.visit(tree)
-            violations.extend(ast_checker.violations)
-
+    if is_python_source(rel_path, content) and not has_syntax_err:
+        tree: ast.Module = ast.parse(content, filename=rel_path)
+        ast_checker = _StrictArchitecturalASTInvariants(
+            file_path=rel_path,
+            source=content,
+        )
+        ast_checker.visit(tree)
+        violations.extend(ast_checker.violations)
     return violations
+
+
+def validate_file_content(rel_path: str, content: str) -> list[RuleViolation]:
+    """Run Ruff static analysis and strict AST architectural invariants on a single file."""
+    if not is_python_source(rel_path, content):
+        return validate_text_block_for_omissions(rel_path, "FILE", content)
+
+    ruff_violations = _run_ruff_stdin_single(rel_path, content)
+    has_syntax_err = any(v.rule_id == "RUFF-SYNTAX" for v in ruff_violations)
+    ast_violations = validate_file_ast_invariants(rel_path, content, has_syntax_err)
+    return ruff_violations + ast_violations
 
 
 def format_violation_report(

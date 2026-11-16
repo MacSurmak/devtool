@@ -1,4 +1,4 @@
-"""Whole-repository cross-file contract verification and Pyright overlay type checker."""
+"""Fast single-overlay batch Ruff, cross-file AST contract, and targeted Pyright verifier."""
 
 import ast
 import json
@@ -11,12 +11,14 @@ from typing import Final, TypedDict
 
 from devtool_pkg.constants import PYRIGHT_TIMEOUT_SEC, SUBPROCESS_TIMEOUT_SEC
 from devtool_pkg.errors import ConfigurationError
+from devtool_pkg.ignore import should_ignore
 from devtool_pkg.models import (
     ClassContract,
     FunctionSignatureContract,
     ModuleContract,
     RuleViolation,
 )
+from devtool_pkg.validator import run_ruff_batch
 
 IGNORED_REPO_DIRS: Final[frozenset[str]] = frozenset(
     {
@@ -33,6 +35,10 @@ IGNORED_REPO_DIRS: Final[frozenset[str]] = frozenset(
         ".ruff_cache",
         ".pytest_cache",
     }
+)
+
+OVERLAY_CONFIG_FILES: Final[frozenset[str]] = frozenset(
+    {"pyproject.toml", "pyrightconfig.json", "py.typed"}
 )
 
 PYRIGHT_IGNORED_EXTERNAL_RULES: Final[frozenset[str]] = frozenset(
@@ -62,6 +68,10 @@ class _PyrightJson(TypedDict, total=False):
     generalDiagnostics: list[_PyrightDiag]
 
 
+class _RuffSyntaxDiag(TypedDict, total=False):
+    filename: str
+
+
 def _extract_line(lines: list[str], lineno: int) -> str:
     """Safely extract a 1-indexed source line for violation reporting."""
     if 1 <= lineno <= len(lines):
@@ -78,22 +88,12 @@ def _rel_path_to_module(rel_path: str) -> str:
     return ".".join(parts)
 
 
-def _has_ruff_syntax_error(rel_path: str, content: str) -> bool:
-    """Check quickly via Ruff whether a Python file has syntax errors."""
-    cmd = [
-        "ruff",
-        "check",
-        "--isolated",
-        "--output-format=json",
-        "--select=E9",
-        "--stdin-filename",
-        rel_path,
-        "-",
-    ]
+def _find_repo_syntax_errors_batch(overlay_root: Path) -> set[str]:
+    """Detect syntax errors across all Python files in the overlay via one Ruff call."""
     try:
         completed = subprocess.run(
-            cmd,
-            input=content,
+            ["ruff", "check", "--isolated", "--output-format=json", "--select=E9", "."],
+            cwd=str(overlay_root),
             env=dict(os.environ),
             capture_output=True,
             text=True,
@@ -105,12 +105,31 @@ def _has_ruff_syntax_error(rel_path: str, content: str) -> bool:
             "Required industrial linter 'ruff' is not installed."
         ) from exc
     except subprocess.TimeoutExpired as exc:
-        raise ConfigurationError(
-            f"Ruff syntax check timed out on '{rel_path}'."
-        ) from exc
+        raise ConfigurationError("Batch Ruff syntax check timed out.") from exc
 
     raw_out = completed.stdout.strip()
-    return bool(raw_out and raw_out != "[]")
+    if not raw_out or raw_out == "[]":
+        return set()
+
+    try:
+        diagnostics: list[_RuffSyntaxDiag] = json.loads(raw_out)
+    except json.JSONDecodeError as exc:
+        raise ConfigurationError(
+            f"Failed to parse Ruff syntax JSON output: {exc.msg}"
+        ) from exc
+
+    prefix = str(overlay_root.resolve()) + "/"
+    broken: set[str] = set()
+    for diag in diagnostics:
+        raw_file = diag["filename"] if "filename" in diag else ""
+        rel_p = (
+            raw_file[len(prefix) :]
+            if raw_file.startswith(prefix)
+            else raw_file
+        ).replace("\\", "/")
+        if rel_p:
+            broken.add(rel_p)
+    return broken
 
 
 def _build_func_contract(
@@ -175,10 +194,7 @@ def _build_class_contract(node: ast.ClassDef, rel_path: str) -> ClassContract:
 
 def _extract_module_contract(rel_path: str, content: str) -> ModuleContract:
     """Parse a syntactically valid Python file and extract its exported contracts."""
-    compiled = compile(
-        content, filename=rel_path, mode="exec", flags=ast.PyCF_ONLY_AST
-    )
-    tree: ast.Module = compiled
+    tree: ast.Module = ast.parse(content, filename=rel_path)
     exports: set[str] = set()
     funcs: dict[str, FunctionSignatureContract] = {}
     classes: dict[str, ClassContract] = {}
@@ -444,13 +460,7 @@ def _check_caller_ast(
     all_known_modules: frozenset[str],
 ) -> list[RuleViolation]:
     """Scan a single repository file for broken imports or mismatched calls to patched modules."""
-    compiled = compile(
-        caller_content,
-        filename=caller_path,
-        mode="exec",
-        flags=ast.PyCF_ONLY_AST,
-    )
-    tree: ast.Module = compiled
+    tree: ast.Module = ast.parse(caller_content, filename=caller_path)
     lines = caller_content.splitlines()
     violations: list[RuleViolation] = []
 
@@ -525,107 +535,100 @@ def _check_caller_ast(
     return violations
 
 
-def _collect_repo_python_files(
+def _walk_overlay_and_collect_python(
     root: Path,
+    overlay_root: Path,
     staged_files: dict[str, str],
     deleted_paths: set[str],
+    extra_symlink_paths: frozenset[str],
+    ignore_rules: tuple[str, ...],
 ) -> dict[str, str]:
-    """Read all non-ignored repository Python files merged with in-memory staged changes."""
+    """Populate symlinked Python-only overlay and return merged Python file contents."""
     repo_py_files: dict[str, str] = {}
+
     for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = Path(dirpath).relative_to(root)
         dirnames[:] = [
             d
             for d in dirnames
-            if d not in IGNORED_REPO_DIRS and not d.startswith(".")
+            if d not in IGNORED_REPO_DIRS
+            and not d.startswith(".")
+            and not should_ignore(
+                rel_dir / d if str(rel_dir) != "." else Path(d), True, ignore_rules
+            )
         ]
         for fname in filenames:
-            if not fname.endswith(".py"):
-                continue
-            full_p = Path(dirpath) / fname
-            rel_p = str(full_p.relative_to(root)).replace("\\", "/")
+            src_file = Path(dirpath) / fname
+            rel_path_obj = src_file.relative_to(root)
+            rel_p = str(rel_path_obj).replace("\\", "/")
             if rel_p in deleted_paths or rel_p in staged_files:
                 continue
-            repo_py_files[rel_p] = full_p.read_text(encoding="utf-8", errors="replace")
+            is_py_or_cfg = (
+                fname.endswith((".py", ".pyi"))
+                or fname in OVERLAY_CONFIG_FILES
+                or rel_p in extra_symlink_paths
+            )
+            if not is_py_or_cfg or should_ignore(rel_path_obj, False, ignore_rules):
+                continue
+
+            dst_file = overlay_root / rel_p
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(src_file, dst_file)
+            if fname.endswith((".py", ".pyi")) or rel_p in extra_symlink_paths:
+                repo_py_files[rel_p] = src_file.read_text(
+                    encoding="utf-8", errors="replace"
+                )
 
     for rel_p, content in staged_files.items():
-        if rel_p.endswith(".py"):
+        dst_file = overlay_root / rel_p
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        dst_file.write_text(content, encoding="utf-8")
+        if rel_p.endswith((".py", ".pyi")) or rel_p in extra_symlink_paths:
             repo_py_files[rel_p] = content
+
     return repo_py_files
 
 
-def validate_repo_cross_references(
-    root: Path,
-    staged_files: dict[str, str],
+def _check_cross_references_in_memory(
+    repo_py_files: dict[str, str],
     deleted_paths: set[str],
+    contract_targets: frozenset[str],
+    syntax_error_files: set[str],
 ) -> list[RuleViolation]:
-    """Verify cross-file imports, function calls, and class constructors across the repository."""
-    repo_py_files = _collect_repo_python_files(root, staged_files, deleted_paths)
+    """Check cross-file imports and call contracts across all valid Python files."""
     deleted_modules = frozenset(
         _rel_path_to_module(dp) for dp in deleted_paths if dp.endswith(".py")
     )
     all_known_modules = frozenset(_rel_path_to_module(rp) for rp in repo_py_files)
 
-    staged_syntax_errors: set[str] = set()
-    staged_contracts: dict[str, ModuleContract] = {}
-    for rel_p, content in staged_files.items():
-        if not rel_p.endswith(".py"):
+    target_contracts: dict[str, ModuleContract] = {}
+    for rel_p in sorted(contract_targets):
+        if not rel_p.endswith(".py") or rel_p in syntax_error_files:
             continue
-        if _has_ruff_syntax_error(rel_p, content):
-            staged_syntax_errors.add(rel_p)
-        else:
-            mc = _extract_module_contract(rel_p, content)
-            staged_contracts[mc.module_name] = mc
+        if rel_p in repo_py_files:
+            mc = _extract_module_contract(rel_p, repo_py_files[rel_p])
+            target_contracts[mc.module_name] = mc
 
     violations: list[RuleViolation] = []
     for caller_path, caller_content in sorted(repo_py_files.items()):
-        if caller_path in staged_syntax_errors or _has_ruff_syntax_error(
-            caller_path, caller_content
-        ):
+        if caller_path in syntax_error_files or not caller_path.endswith(".py"):
             continue
         violations.extend(
             _check_caller_ast(
                 caller_path=caller_path,
                 caller_content=caller_content,
                 deleted_modules=deleted_modules,
-                staged_contracts=staged_contracts,
+                staged_contracts=target_contracts,
                 all_known_modules=all_known_modules,
             )
         )
     return violations
 
 
-def _populate_pyright_overlay(
-    root: Path,
-    overlay_root: Path,
-    staged_files: dict[str, str],
-    deleted_paths: set[str],
-) -> None:
-    """Create a zero-mutation symlinked overlay of the repository with staged files applied."""
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [
-            d
-            for d in dirnames
-            if d not in IGNORED_REPO_DIRS and not d.startswith(".")
-        ]
-        for fname in filenames:
-            src_file = Path(dirpath) / fname
-            rel_p = str(src_file.relative_to(root)).replace("\\", "/")
-            if rel_p in deleted_paths or rel_p in staged_files:
-                continue
-            dst_file = overlay_root / rel_p
-            dst_file.parent.mkdir(parents=True, exist_ok=True)
-            os.symlink(src_file, dst_file)
-
-    for rel_p, content in staged_files.items():
-        dst_file = overlay_root / rel_p
-        dst_file.parent.mkdir(parents=True, exist_ok=True)
-        dst_file.write_text(content, encoding="utf-8")
-
-
 def _parse_pyright_violations(
     raw_json: str,
     overlay_root: Path,
-    target_filter: frozenset[str] | None,
+    target_filter: frozenset[str],
 ) -> list[RuleViolation]:
     """Convert Pyright JSON diagnostics into RuleViolations, filtering external container imports."""
     try:
@@ -653,7 +656,7 @@ def _parse_pyright_violations(
             if raw_file.startswith(overlay_prefix)
             else raw_file
         ).replace("\\", "/")
-        if target_filter is not None and rel_p not in target_filter:
+        if rel_p not in target_filter:
             continue
 
         lineno = 1
@@ -682,40 +685,82 @@ def _parse_pyright_violations(
     return violations
 
 
-def run_pyright_overlay(
-    root: Path,
-    staged_files: dict[str, str],
-    deleted_paths: set[str],
-    target_filter: frozenset[str] | None,
+def _run_pyright_targeted(
+    overlay_root: Path,
+    py_targets: list[str],
 ) -> list[RuleViolation]:
-    """Execute Pyright across the entire repository overlay with staged changes applied."""
+    """Run Pyright strictly on target Python files inside the full repository overlay."""
+    if not py_targets:
+        return []
     pyright_bin = shutil.which("pyright")
     if pyright_bin is None:
         raise ConfigurationError(
             "Required type checker 'pyright' is not installed. Install it via: pip install pyright"
         )
 
-    with tempfile.TemporaryDirectory(prefix="devtool_pyright_") as tmp_dir_str:
-        overlay_root = Path(tmp_dir_str)
-        _populate_pyright_overlay(root, overlay_root, staged_files, deleted_paths)
-        try:
-            completed = subprocess.run(
-                [pyright_bin, "--outputjson"],
-                cwd=str(overlay_root),
-                env=dict(os.environ),
-                capture_output=True,
-                text=True,
-                timeout=PYRIGHT_TIMEOUT_SEC,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise ConfigurationError(
-                f"Pyright type check timed out after {PYRIGHT_TIMEOUT_SEC}s."
-            ) from exc
+    try:
+        completed = subprocess.run(
+            [pyright_bin, "--outputjson", *py_targets],
+            cwd=str(overlay_root),
+            env=dict(os.environ),
+            capture_output=True,
+            text=True,
+            timeout=PYRIGHT_TIMEOUT_SEC,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ConfigurationError(
+            f"Pyright type check timed out after {PYRIGHT_TIMEOUT_SEC}s."
+        ) from exc
 
-        raw_out = completed.stdout.strip()
-        if not raw_out:
-            raise ConfigurationError(
-                f"Pyright produced empty output (exit {completed.returncode}): {completed.stderr}"
-            )
-        return _parse_pyright_violations(raw_out, overlay_root, target_filter)
+    raw_out = completed.stdout.strip()
+    if not raw_out:
+        raise ConfigurationError(
+            f"Pyright produced empty output (exit {completed.returncode}): {completed.stderr}"
+        )
+    return _parse_pyright_violations(raw_out, overlay_root, frozenset(py_targets))
+
+
+def run_fast_overlay_checks(
+    root: Path,
+    staged_files: dict[str, str],
+    deleted_paths: set[str],
+    target_paths: list[str],
+    contents_by_path: dict[str, str],
+    contract_targets: frozenset[str],
+    ignore_rules: tuple[str, ...],
+) -> tuple[list[RuleViolation], list[RuleViolation], set[str]]:
+    """
+    Execute batch Ruff, targeted Pyright, and whole-repo AST cross-reference checks
+    within a single symlinked overlay directory.
+    Returns (file_and_pyright_violations, cross_file_violations, syntax_error_paths).
+    """
+    with tempfile.TemporaryDirectory(prefix="devtool_overlay_") as tmp_dir_str:
+        overlay_root = Path(tmp_dir_str)
+        repo_py_files = _walk_overlay_and_collect_python(
+            root=root,
+            overlay_root=overlay_root,
+            staged_files=staged_files,
+            deleted_paths=deleted_paths,
+            extra_symlink_paths=frozenset(target_paths),
+            ignore_rules=ignore_rules,
+        )
+
+        ruff_violations = run_ruff_batch(overlay_root, target_paths, contents_by_path)
+        syntax_errors = _find_repo_syntax_errors_batch(overlay_root)
+        for rv in ruff_violations:
+            if rv.rule_id == "RUFF-SYNTAX":
+                syntax_errors.add(rv.file_path)
+
+        py_targets = sorted(
+            p for p in target_paths if p.endswith((".py", ".pyi"))
+        )
+        pyright_violations = _run_pyright_targeted(overlay_root, py_targets)
+
+        cross_violations = _check_cross_references_in_memory(
+            repo_py_files=repo_py_files,
+            deleted_paths=deleted_paths,
+            contract_targets=contract_targets,
+            syntax_error_files=syntax_errors,
+        )
+        return ruff_violations + pyright_violations, cross_violations, syntax_errors
