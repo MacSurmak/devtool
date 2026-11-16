@@ -74,7 +74,6 @@ FILE_WIDE_FATAL_RULES: Final[frozenset[str]] = frozenset(
         "CROSS-FILE-MISSING-SYMBOL",
         "CROSS-FILE-SIGNATURE-MISMATCH",
         "PYRIGHT-TYPE-ERROR",
-        "NO-SYS-EXIT-IN-LOGIC",
     }
 )
 

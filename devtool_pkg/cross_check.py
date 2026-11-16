@@ -3,6 +3,7 @@
 import ast
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -43,6 +44,10 @@ OVERLAY_CONFIG_FILES: Final[frozenset[str]] = frozenset(
 
 PYRIGHT_IGNORED_EXTERNAL_RULES: Final[frozenset[str]] = frozenset(
     {"reportMissingImports", "reportMissingModuleSource"}
+)
+
+FROM_IMPORT_MOD_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^\s*from\s+([A-Za-z0-9_.]+)\s+import\b"
 )
 
 
@@ -625,10 +630,27 @@ def _check_cross_references_in_memory(
     return violations
 
 
+def _is_external_unknown_import_symbol(
+    rule: str,
+    msg: str,
+    snippet: str,
+    local_root_packages: frozenset[str],
+) -> bool:
+    """Return True if Pyright flagged an unknown import symbol on an external container package."""
+    if rule != "reportAttributeAccessIssue" or "is unknown import symbol" not in msg:
+        return False
+    match = FROM_IMPORT_MOD_PATTERN.match(snippet)
+    if match is None:
+        return False
+    root_pkg = match.group(1).split(".")[0]
+    return root_pkg not in local_root_packages
+
+
 def _parse_pyright_violations(
     raw_json: str,
     overlay_root: Path,
     target_filter: frozenset[str],
+    local_root_packages: frozenset[str],
 ) -> list[RuleViolation]:
     """Convert Pyright JSON diagnostics into RuleViolations, filtering external container imports."""
     try:
@@ -672,6 +694,10 @@ def _parse_pyright_violations(
             )
 
         msg = diag["message"] if "message" in diag else "Type checking error"
+        if _is_external_unknown_import_symbol(
+            rule, msg, snippet, local_root_packages
+        ):
+            continue
         violations.append(
             RuleViolation(
                 file_path=rel_p,
@@ -688,6 +714,7 @@ def _parse_pyright_violations(
 def _run_pyright_targeted(
     overlay_root: Path,
     py_targets: list[str],
+    local_root_packages: frozenset[str],
 ) -> list[RuleViolation]:
     """Run Pyright strictly on target Python files inside the full repository overlay."""
     if not py_targets:
@@ -718,7 +745,9 @@ def _run_pyright_targeted(
         raise ConfigurationError(
             f"Pyright produced empty output (exit {completed.returncode}): {completed.stderr}"
         )
-    return _parse_pyright_violations(raw_out, overlay_root, frozenset(py_targets))
+    return _parse_pyright_violations(
+        raw_out, overlay_root, frozenset(py_targets), local_root_packages
+    )
 
 
 def run_fast_overlay_checks(
@@ -752,10 +781,17 @@ def run_fast_overlay_checks(
             if rv.rule_id == "RUFF-SYNTAX":
                 syntax_errors.add(rv.file_path)
 
+        local_root_packages = frozenset(
+            Path(rp).parts[0]
+            for rp in repo_py_files
+            if Path(rp).parts
+        )
         py_targets = sorted(
             p for p in target_paths if p.endswith((".py", ".pyi"))
         )
-        pyright_violations = _run_pyright_targeted(overlay_root, py_targets)
+        pyright_violations = _run_pyright_targeted(
+            overlay_root, py_targets, local_root_packages
+        )
 
         cross_violations = _check_cross_references_in_memory(
             repo_py_files=repo_py_files,
