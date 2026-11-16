@@ -95,6 +95,30 @@ class OrderedPatchOp:
 
 
 @dataclass(frozen=True)
+class FunctionSignatureContract:
+    """Extracted parameter contract of a top-level Python function."""
+
+    func_name: str
+    def_file: str
+    def_line: int
+    pos_names: tuple[str, ...]
+    all_arg_names: frozenset[str]
+    required_arg_names: frozenset[str]
+    max_pos_args: int | None
+    has_kwargs: bool
+
+
+@dataclass(frozen=True)
+class ModuleContract:
+    """Exported symbols and top-level function contracts of a Python module."""
+
+    module_name: str
+    rel_path: str
+    exported_symbols: frozenset[str]
+    functions: dict[str, FunctionSignatureContract]
+
+
+@dataclass(frozen=True)
 class ParsedPatch:
     """Parsed representation of a devtool patch block."""
 

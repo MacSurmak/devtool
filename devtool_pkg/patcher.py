@@ -47,6 +47,7 @@ from devtool_pkg.validator import (
     format_violation_report,
     validate_commit_message,
     validate_file_content,
+    validate_repo_cross_references,
 )
 
 
@@ -665,9 +666,20 @@ def apply_patch(
                     )
                 )
 
+    cross_file_violations = validate_repo_cross_references(
+        root=ws.root,
+        staged_files=staged_files,
+        deleted_paths=deleted_paths,
+    )
+    all_violations.extend(cross_file_violations)
+
     fatal_outside_by_file: dict[str, list[int]] = {}
     for av in all_violations:
-        if av.message.startswith("[BROKEN REFERENCE IN FILE OUTSIDE PATCH BLOCKS]"):
+        if (
+            av.message.startswith("[BROKEN REFERENCE IN FILE OUTSIDE PATCH BLOCKS]")
+            or av.rule_id in FILE_WIDE_FATAL_RULES
+            and not av.message.startswith("[INSIDE ")
+        ):
             if av.file_path not in fatal_outside_by_file:
                 fatal_outside_by_file[av.file_path] = []
             fatal_outside_by_file[av.file_path].append(av.line_number)
