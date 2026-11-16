@@ -121,12 +121,13 @@ class ClassContract:
 
 @dataclass(frozen=True)
 class ModuleContract:
-    """Exported symbols and top-level function contracts of a Python module."""
+    """Exported symbols, function contracts, and class contracts of a Python module."""
 
     module_name: str
     rel_path: str
     exported_symbols: frozenset[str]
     functions: dict[str, FunctionSignatureContract]
+    classes: dict[str, ClassContract]
 
 
 @dataclass(frozen=True)
