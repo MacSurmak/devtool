@@ -2,6 +2,7 @@
 
 import argparse
 import sys
+from types import TracebackType
 
 from devtool_pkg.constants import DEFAULT_DIFF_COMMIT, DEFAULT_TARGET_DIR
 from devtool_pkg.dumper import dump_project, export_diff, export_tree
@@ -129,51 +130,61 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _devtool_excepthook(
+    exc_type: type[BaseException],
+    exc_value: BaseException,
+    exc_traceback: TracebackType | None,
+) -> None:
+    """Print clean domain error reports for DevtoolError and full tracebacks otherwise."""
+    if issubclass(exc_type, DevtoolError):
+        print(f"\n{exc_value}\n", file=sys.stderr)
+        return
+    sys.__excepthook__(exc_type, exc_value, exc_traceback)
+
+
+def _dispatch_command(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> None:
+    """Route parsed CLI arguments to the corresponding domain command."""
+    if args.command == "init":
+        init_project(init_git=bool(args.git), remote_url=args.remote)
+    elif args.command == "dump":
+        dump_project(
+            output_path=args.output,
+            targets=list(args.targets),
+            full_dump=bool(args.full),
+            since_commit=args.since,
+        )
+    elif args.command == "diff":
+        export_diff(
+            commit=str(args.commit),
+            output_path=args.output,
+            to_stdout=bool(args.stdout),
+        )
+    elif args.command == "apply":
+        apply_patch(patch_path=args.file, force_push=bool(args.push))
+    elif args.command == "check":
+        validate_existing_files(targets=list(args.targets))
+    elif args.command == "branch":
+        manage_branches(branch_name=args.name)
+    elif args.command == "black":
+        run_black(target=str(args.target))
+    elif args.command == "rollback":
+        git_rollback()
+    elif args.command == "tree":
+        export_tree(
+            target=str(args.target),
+            output_path=args.output,
+            to_stdout=bool(args.stdout),
+        )
+    else:
+        parser.print_help()
+
+
 def main() -> None:
     """CLI entrypoint with fail-fast domain error reporting."""
+    sys.excepthook = _devtool_excepthook
     parser = build_parser()
     args = parser.parse_args()
-
-    try:
-        if args.command == "init":
-            init_project(
-                init_git=bool(args.git),
-                remote_url=args.remote,
-            )
-        elif args.command == "dump":
-            dump_project(
-                output_path=args.output,
-                targets=list(args.targets),
-                full_dump=bool(args.full),
-                since_commit=args.since,
-            )
-        elif args.command == "diff":
-            export_diff(
-                commit=str(args.commit),
-                output_path=args.output,
-                to_stdout=bool(args.stdout),
-            )
-        elif args.command == "apply":
-            apply_patch(
-                patch_path=args.file,
-                force_push=bool(args.push),
-            )
-        elif args.command == "check":
-            validate_existing_files(targets=list(args.targets))
-        elif args.command == "branch":
-            manage_branches(branch_name=args.name)
-        elif args.command == "black":
-            run_black(target=str(args.target))
-        elif args.command == "rollback":
-            git_rollback()
-        elif args.command == "tree":
-            export_tree(
-                target=str(args.target),
-                output_path=args.output,
-                to_stdout=bool(args.stdout),
-            )
-        else:
-            parser.print_help()
-    except DevtoolError as exc:
-        print(f"\n{exc}\n", file=sys.stderr)
-        sys.exit(1)
+    _dispatch_command(parser, args)
