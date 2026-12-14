@@ -64,6 +64,8 @@ from devtool_pkg.validator import (
     format_violation_report,
     is_python_source,
     validate_commit_message,
+    filter_violations_by_profile,
+    load_validation_profile,
     validate_file_ast_invariants,
     validate_text_block_for_omissions,
 )
@@ -688,6 +690,7 @@ def _evaluate_staged_overlay(
         else ()
     )
 
+    profile = load_validation_profile(ws.config_file)
     overlay_violations, cross_violations, syntax_errors = run_fast_overlay_checks(
         root=ws.root,
         staged_files=staged_files,
@@ -696,13 +699,17 @@ def _evaluate_staged_overlay(
         contents_by_path=staged_files,
         contract_targets=frozenset(py_target_paths),
         ignore_rules=ignore_rules,
+        profile=profile,
     )
 
     raw_violations: list[RuleViolation] = list(overlay_violations)
     for rel_p, final_content in staged_files.items():
         raw_violations.extend(
-            validate_file_ast_invariants(
-                rel_p, final_content, rel_p in syntax_errors
+            filter_violations_by_profile(
+                validate_file_ast_invariants(
+                    rel_p, final_content, rel_p in syntax_errors
+                ),
+                profile,
             )
         )
 
@@ -932,6 +939,7 @@ def validate_existing_files(targets: list[str]) -> None:
         else ()
     )
     target_paths = sorted(checked_map.keys())
+    profile = load_validation_profile(ws.config_file)
     all_violations, cross_violations, syntax_errors = run_fast_overlay_checks(
         root=ws.root,
         staged_files={},
@@ -940,13 +948,17 @@ def validate_existing_files(targets: list[str]) -> None:
         contents_by_path=checked_map,
         contract_targets=frozenset(target_paths),
         ignore_rules=ignore_rules,
+        profile=profile,
     )
     all_violations.extend(cross_violations)
 
     for rel_str, content in checked_map.items():
         all_violations.extend(
-            validate_file_ast_invariants(
-                rel_str, content, rel_str in syntax_errors
+            filter_violations_by_profile(
+                validate_file_ast_invariants(
+                    rel_str, content, rel_str in syntax_errors
+                ),
+                profile,
             )
         )
 

@@ -19,7 +19,13 @@ from devtool_pkg.models import (
     ModuleContract,
     RuleViolation,
 )
-from devtool_pkg.validator import run_ruff_batch
+from devtool_pkg.validator import (
+    ValidationProfile,
+    default_validation_profile,
+    filter_violations_by_profile,
+    parse_python_ast_compat,
+    run_ruff_batch,
+)
 
 IGNORED_REPO_DIRS: Final[frozenset[str]] = frozenset(
     {
@@ -199,7 +205,7 @@ def _build_class_contract(node: ast.ClassDef, rel_path: str) -> ClassContract:
 
 def _extract_module_contract(rel_path: str, content: str) -> ModuleContract:
     """Parse a syntactically valid Python file and extract its exported contracts."""
-    tree: ast.Module = ast.parse(content, filename=rel_path)
+    tree: ast.Module = parse_python_ast_compat(content, rel_path=rel_path)
     exports: set[str] = set()
     funcs: dict[str, FunctionSignatureContract] = {}
     classes: dict[str, ClassContract] = {}
@@ -217,8 +223,8 @@ def _extract_module_contract(rel_path: str, content: str) -> ModuleContract:
                     exports.add(t.id)
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             exports.add(stmt.target.id)
-        elif hasattr(ast, "TypeAlias") and isinstance(stmt, ast.TypeAlias):
-            exports.add(ast.unparse(stmt.name))
+        elif type(stmt).__name__ == "TypeAlias":
+            exports.add(ast.unparse(getattr(stmt, "name")))
         elif isinstance(stmt, ast.ImportFrom):
             for alias in stmt.names:
                 exports.add(alias.asname if alias.asname is not None else alias.name)
@@ -465,7 +471,7 @@ def _check_caller_ast(
     all_known_modules: frozenset[str],
 ) -> list[RuleViolation]:
     """Scan a single repository file for broken imports or mismatched calls to patched modules."""
-    tree: ast.Module = ast.parse(caller_content, filename=caller_path)
+    tree: ast.Module = parse_python_ast_compat(caller_content, rel_path=caller_path)
     lines = caller_content.splitlines()
     violations: list[RuleViolation] = []
 
@@ -758,6 +764,8 @@ def run_fast_overlay_checks(
     contents_by_path: dict[str, str],
     contract_targets: frozenset[str],
     ignore_rules: tuple[str, ...],
+    *,
+    profile: ValidationProfile | None = None,
 ) -> tuple[list[RuleViolation], list[RuleViolation], set[str]]:
     """
     Execute batch Ruff, targeted Pyright, and whole-repo AST cross-reference checks
@@ -775,7 +783,16 @@ def run_fast_overlay_checks(
             ignore_rules=ignore_rules,
         )
 
-        ruff_violations = run_ruff_batch(overlay_root, target_paths, contents_by_path)
+        active_profile = profile if profile is not None else default_validation_profile()
+        ruff_violations = filter_violations_by_profile(
+            run_ruff_batch(
+                overlay_root,
+                target_paths,
+                contents_by_path,
+                target_python=active_profile.target_python,
+            ),
+            active_profile,
+        )
         syntax_errors = _find_repo_syntax_errors_batch(overlay_root)
         for rv in ruff_violations:
             if rv.rule_id == "RUFF-SYNTAX":
@@ -799,4 +816,8 @@ def run_fast_overlay_checks(
             contract_targets=contract_targets,
             syntax_error_files=syntax_errors,
         )
-        return ruff_violations + pyright_violations, cross_violations, syntax_errors
+        return (
+            ruff_violations + filter_violations_by_profile(pyright_violations, active_profile),
+            filter_violations_by_profile(cross_violations, active_profile),
+            syntax_errors,
+        )

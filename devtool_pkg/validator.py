@@ -5,10 +5,14 @@ import json
 import os
 import re
 import subprocess
+import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, TypedDict
 
 from devtool_pkg.constants import (
+    DEFAULT_TARGET_PYTHON,
+    TEST_PATH_RELAXED_RULES,
     HEAVY_SEP_WIDTH,
     MAX_ALLOWED_BROAD_EXCEPTIONS,
     MIN_DICT_GET_DEFAULT_ARGS,
@@ -162,6 +166,89 @@ def validate_text_block_for_omissions(
     return violations
 
 
+@dataclass(frozen=True)
+class ValidationProfile:
+    """Per-project validation settings loaded from .ai/config.json."""
+
+    target_python: str
+    disabled_rules: frozenset[str]
+    test_paths: tuple[str, ...]
+
+
+def default_validation_profile() -> ValidationProfile:
+    """Return the default strict validation profile."""
+    return ValidationProfile(
+        target_python=DEFAULT_TARGET_PYTHON,
+        disabled_rules=frozenset(),
+        test_paths=("tests/",),
+    )
+
+
+def load_validation_profile(config_file: Path) -> ValidationProfile:
+    """Load optional validation overrides from .ai/config.json."""
+    if not config_file.exists():
+        return default_validation_profile()
+    raw = json.loads(config_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or "validation" not in raw:
+        return default_validation_profile()
+    val_cfg = raw["validation"]
+    if not isinstance(val_cfg, dict):
+        return default_validation_profile()
+    target_py = val_cfg.get("target_python", DEFAULT_TARGET_PYTHON)
+    disabled = val_cfg.get("disabled_rules", [])
+    test_paths = val_cfg.get("test_paths", ["tests/"])
+    return ValidationProfile(
+        target_python=str(target_py),
+        disabled_rules=frozenset(str(x) for x in disabled),
+        test_paths=tuple(str(x) for x in test_paths),
+    )
+
+
+def _is_test_path(rel_path: str, profile: ValidationProfile) -> bool:
+    """Return True if rel_path belongs to a configured test directory or test module."""
+    norm = rel_path.replace("\\", "/")
+    if any(norm.startswith(prefix) for prefix in profile.test_paths):
+        return True
+    base = Path(norm).name
+    return base.startswith("test_") or base.endswith("_test.py") or base == "conftest.py"
+
+
+def strip_pep695_for_legacy_ast(source: str) -> str:
+    """Convert PEP 695 `type Alias = ...` statements to assignments for Python < 3.12 AST."""
+    return re.sub(
+        r"^([ \t]*)type[ \t]+([A-Za-z_]\w*(?:\[[^\]]+\])?)[ \t]*=",
+        lambda m: f"{m.group(1)}{m.group(2).split('[', 1)[0]} =",
+        source,
+        flags=re.MULTILINE,
+    )
+
+
+def parse_python_ast_compat(content: str, *, rel_path: str) -> ast.Module:
+    """Parse Python source into an AST module, supporting PEP 695 on Python < 3.12."""
+    try:
+        return ast.parse(content, filename=rel_path)
+    except SyntaxError:
+        if sys.version_info >= (3, 12):
+            raise
+        rewritten = strip_pep695_for_legacy_ast(content)
+        if rewritten == content:
+            raise
+        return ast.parse(rewritten, filename=rel_path)
+
+
+def filter_violations_by_profile(
+    violations: list[RuleViolation],
+    profile: ValidationProfile,
+) -> list[RuleViolation]:
+    """Filter violations according to disabled_rules and test_paths relaxations."""
+    return [
+        v
+        for v in violations
+        if v.rule_id not in profile.disabled_rules
+        and not (_is_test_path(v.file_path, profile) and v.rule_id in TEST_PATH_RELAXED_RULES)
+    ]
+
+
 def parse_ruff_json_diagnostics(
     raw_json: str,
     path_prefix: str,
@@ -217,6 +304,8 @@ def run_ruff_batch(
     cwd: Path,
     rel_paths: list[str],
     contents_by_path: dict[str, str],
+    *,
+    target_python: str = DEFAULT_TARGET_PYTHON,
 ) -> list[RuleViolation]:
     """Run one batch Ruff check across all target files in cwd."""
     if not rel_paths:
@@ -225,6 +314,7 @@ def run_ruff_batch(
         "ruff",
         "check",
         "--isolated",
+        f"--target-version={target_python}",
         "--output-format=json",
         f"--select={RUFF_SELECT_RULES}",
         "--config",
@@ -259,12 +349,18 @@ def run_ruff_batch(
     return parse_ruff_json_diagnostics(raw_out, prefix, contents_by_path)
 
 
-def _run_ruff_stdin_single(rel_path: str, content: str) -> list[RuleViolation]:
+def _run_ruff_stdin_single(
+    rel_path: str,
+    content: str,
+    *,
+    target_python: str = DEFAULT_TARGET_PYTHON,
+) -> list[RuleViolation]:
     """Run isolated Ruff linter via stdin for a single standalone file check."""
     cmd = [
         "ruff",
         "check",
         "--isolated",
+        f"--target-version={target_python}",
         "--output-format=json",
         f"--select={RUFF_SELECT_RULES}",
         "--config",
@@ -333,6 +429,8 @@ class _StrictArchitecturalASTInvariants(ast.NodeVisitor):
         """Enforce explicit type annotations and immutability on module-level variables."""
         for stmt in node.body:
             if isinstance(stmt, ast.Assign):
+                if _extract_line(self._lines, stmt.lineno).startswith("type "):
+                    continue
                 for target in stmt.targets:
                     if isinstance(target, ast.Name) and target.id != "__all__":
                         self._add(
@@ -396,14 +494,18 @@ class _StrictArchitecturalASTInvariants(ast.NodeVisitor):
         self,
         node: ast.FunctionDef | ast.AsyncFunctionDef,
     ) -> None:
-        if node.args.defaults or any(d is not None for d in node.args.kw_defaults):
+        bad_pos_defaults = [
+            d for d in node.args.defaults
+            if not (isinstance(d, ast.Constant) and d.value is None)
+        ]
+        if bad_pos_defaults:
             self._add(
                 lineno=node.lineno,
                 rule_id="NO-DEFAULT-ARGS",
-                law_ref="Law I.3 (No Hidden Defaults in Signatures)",
+                law_ref="Law I.3 (Explicit Signatures & Keyword-Only Defaults)",
                 message=(
-                    f"Function '{node.name}' defines default parameter values. "
-                    "All parameters must be passed explicitly."
+                    f"Function '{node.name}' defines non-None positional default parameter values. "
+                    "Use keyword-only defaults (`*, param=...`) or `= None` instead."
                 ),
             )
         if node.returns is not None:
@@ -623,15 +725,24 @@ class _StrictArchitecturalASTInvariants(ast.NodeVisitor):
         attr_name: str,
     ) -> None:
         kw_map = {kw.arg for kw in node.keywords if kw.arg is not None}
-        if "env" not in kw_map or "timeout" not in kw_map:
+        needs_timeout = attr_name != "Popen"
+        if "env" not in kw_map or (needs_timeout and "timeout" not in kw_map):
+            req = "'env=...' and 'timeout=...'" if needs_timeout else "'env=...'"
             self._add(
                 lineno=node.lineno,
                 rule_id="SUBPROCESS-ISOLATION",
                 law_ref="Law I.7 (Runtime & Process Isolation)",
-                message=(
-                    f"subprocess.{attr_name}() must explicitly specify both 'env=...' and 'timeout=...'"
-                ),
+                message=f"subprocess.{attr_name}() must explicitly specify {req}",
             )
+
+    def _is_cli_entrypoint(self) -> bool:
+        norm = self._file_path.replace("\\", "/")
+        base = Path(norm).name
+        return (
+            norm.startswith("cli/")
+            or "/cli/" in norm
+            or base in ("cli.py", "main.py", "__main__.py", "devtool")
+        )
 
     def _check_attribute_call(
         self,
@@ -644,7 +755,7 @@ class _StrictArchitecturalASTInvariants(ast.NodeVisitor):
             and func_node.value.id == "sys"
             and attr_name == "exit"
         )
-        if is_sys_exit and self._current_func_name not in (None, "main"):
+        if is_sys_exit and not self._is_cli_entrypoint() and self._current_func_name not in (None, "main"):
             self._add(
                 lineno=node.lineno,
                 rule_id="NO-SYS-EXIT-IN-LOGIC",
@@ -656,15 +767,25 @@ class _StrictArchitecturalASTInvariants(ast.NodeVisitor):
             )
             return
 
-        if attr_name in ("setdefault", "getenv"):
+        if attr_name == "getenv":
             self._add(
                 lineno=node.lineno,
-                rule_id="NO-FALLBACK-CALLS",
-                law_ref="Law I.3 (No Hidden Defaults or Fallbacks)",
-                message=f"Method '.{attr_name}()' introduces implicit fallback/default behavior.",
+                rule_id="NO-ENV-FALLBACK",
+                law_ref="Law I.3 (No Implicit Environment Fallbacks)",
+                message="Method '.getenv()' introduces implicit environment fallback behavior.",
             )
         elif attr_name == "get":
-            self._check_get_method_call(node, func_node)
+            is_os_environ = (
+                isinstance(func_node.value, ast.Attribute)
+                and func_node.value.attr == "environ"
+            )
+            if is_os_environ:
+                self._add(
+                    lineno=node.lineno,
+                    rule_id="NO-ENV-FALLBACK",
+                    law_ref="Law I.3 (No Implicit Environment Fallbacks)",
+                    message="Calling 'os.environ.get()' is prohibited; validate required environment variables explicitly.",
+                )
         elif attr_name in BANNED_FS_HEURISTIC_METHODS:
             self._add(
                 lineno=node.lineno,
@@ -685,7 +806,7 @@ class _StrictArchitecturalASTInvariants(ast.NodeVisitor):
         node: ast.Call,
         func_node: ast.Name,
     ) -> None:
-        if func_node.id in ("exit", "quit") and self._current_func_name not in (
+        if func_node.id in ("exit", "quit") and not self._is_cli_entrypoint() and self._current_func_name not in (
             None,
             "main",
         ):
@@ -777,7 +898,7 @@ def validate_file_ast_invariants(
     violations.extend(validate_text_block_for_omissions(rel_path, "FILE", content))
 
     if is_python_source(rel_path, content) and not has_syntax_err:
-        tree: ast.Module = ast.parse(content, filename=rel_path)
+        tree: ast.Module = parse_python_ast_compat(content, rel_path=rel_path)
         ast_checker = _StrictArchitecturalASTInvariants(
             file_path=rel_path,
             source=content,
@@ -787,15 +908,28 @@ def validate_file_ast_invariants(
     return violations
 
 
-def validate_file_content(rel_path: str, content: str) -> list[RuleViolation]:
+def validate_file_content(
+    rel_path: str,
+    content: str,
+    *,
+    profile: ValidationProfile | None = None,
+) -> list[RuleViolation]:
     """Run Ruff static analysis and strict AST architectural invariants on a single file."""
+    active_profile = profile if profile is not None else default_validation_profile()
     if not is_python_source(rel_path, content):
-        return validate_text_block_for_omissions(rel_path, "FILE", content)
+        return filter_violations_by_profile(
+            validate_text_block_for_omissions(rel_path, "FILE", content),
+            active_profile,
+        )
 
-    ruff_violations = _run_ruff_stdin_single(rel_path, content)
+    ruff_violations = _run_ruff_stdin_single(
+        rel_path,
+        content,
+        target_python=active_profile.target_python,
+    )
     has_syntax_err = any(v.rule_id == "RUFF-SYNTAX" for v in ruff_violations)
     ast_violations = validate_file_ast_invariants(rel_path, content, has_syntax_err)
-    return ruff_violations + ast_violations
+    return filter_violations_by_profile(ruff_violations + ast_violations, active_profile)
 
 
 def format_violation_report(

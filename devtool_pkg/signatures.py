@@ -382,8 +382,10 @@ def extract_python_signatures(content: str) -> list[str]:
         sigs.append(f"[imports: {', '.join(unique_mods)}]")
 
     for node in tree.body:
-        if hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias):
-            sigs.append(f"type {ast.unparse(node.name)} = {ast.unparse(node.value)}")
+        if type(node).__name__ == "TypeAlias":
+            sigs.append(
+                f"type {ast.unparse(getattr(node, 'name'))} = {ast.unparse(getattr(node, 'value'))}"
+            )
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             sigs.append(f"const {node.target.id}: {ast.unparse(node.annotation)}")
         elif isinstance(node, ast.Assign):
